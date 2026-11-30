@@ -204,7 +204,38 @@ static void update_reading(lv_obj_t *label, float value)
     update_label(label, text);
 }
 
-void MeasurementView_Update(measurement_t measurement)
+/* PD 状态用于确认 CC 检测、能力公告和 PPS 合约三个阶段。 */
+static void update_pd_status(pd_display_data_t pd_data)
+{
+    const char *pd_text;
+
+    switch (pd_data.state)
+    {
+        case PD_DISPLAY_CC_ATTACHED: pd_text = "CC OK"; break;
+        case PD_DISPLAY_SOURCE_CAP:  pd_text = "PD CAP"; break;
+        case PD_DISPLAY_REQUESTING:  pd_text = "PD REQ"; break;
+        case PD_DISPLAY_PPS_READY:   pd_text = "PPS OK"; break;
+        case PD_DISPLAY_ERROR:       pd_text = "PD ERR"; break;
+        default:                     pd_text = "PD: WAIT"; break;
+    }
+    update_label(ui_PdSignalValue, pd_text);
+
+    if (pd_data.state == PD_DISPLAY_PPS_READY &&
+        pd_data.negotiated_mv >= 1000U)
+    {
+        char text[12];
+        lv_snprintf(text, sizeof(text), "PPS %lu.%02luV",
+                    (unsigned long)(pd_data.negotiated_mv / 1000U),
+                    (unsigned long)((pd_data.negotiated_mv % 1000U) / 10U));
+        update_label(ui_PdVoltageValue, text);
+    }
+    else
+    {
+        update_label(ui_PdVoltageValue, "PPS --");
+    }
+}
+
+void MeasurementView_Update(measurement_t measurement, pd_display_data_t pd_data)
 {
     const char *status_text;
     const char *range_text;
@@ -232,13 +263,14 @@ void MeasurementView_Update(measurement_t measurement)
         update_label(ui_CurrentValue, "--");
     }
     update_label(ui_MeasurementStatus, status_text);
+    update_pd_status(pd_data);
 
     /* 从测量快照取物理挡位，和同一快照中的读数、状态一起显示。 */
     switch (measurement.range)
     {
-        case HIGH_CUR: range_text = "HIGH RANGE"; break;
-        case MID_CUR:  range_text = "MID RANGE"; break;
-        case LOW_CUR:  range_text = "LOW RANGE"; break;
+        case HIGH_CUR: range_text = "HIGH"; break;
+        case MID_CUR:  range_text = "MID"; break;
+        case LOW_CUR:  range_text = "LOW"; break;
         default:       range_text = "--"; break;
     }
 

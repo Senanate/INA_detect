@@ -40,6 +40,30 @@ volatile uint32_t adc_timeout_count = 0U;
 static volatile uint32_t key_queue_drop_count = 0U;
 
 static measurement_t latest_measurement;
+static pd_display_data_t pd_display_data;
+
+/* PD 状态和电压成组发布，避免首页读到分属两次协商的数据。 */
+static void PD_SetDisplayData(pd_display_state_t state, uint16_t negotiated_mv)
+{
+    taskENTER_CRITICAL();
+    pd_display_data.state = state;
+    pd_display_data.negotiated_mv = negotiated_mv;
+    taskEXIT_CRITICAL();
+}
+
+bool PD_GetDisplayData(pd_display_data_t *data)
+{
+    if (data == NULL)
+    {
+        return false;
+    }
+
+    taskENTER_CRITICAL();
+    *data = pd_display_data;
+    taskEXIT_CRITICAL();
+    return true;
+}
+
 /*其他功能函数*/
 /**
  * @brief 根据一块采样的电流峰值和有效性决定目标挡位。
@@ -207,6 +231,7 @@ void LCDTestTask(void *argument)
              (uint32_t)(current_tick - last_refresh_tick) >= MeasurementView_RefreshIntervalMs()))
         {
             measurement_t snapshot;
+            pd_display_data_t pd_snapshot = {PD_DISPLAY_IDLE, 0U};
             meter_needs_refresh = false;
             last_refresh_tick = current_tick;
 
@@ -219,7 +244,8 @@ void LCDTestTask(void *argument)
             }
             taskEXIT_CRITICAL();
 
-            MeasurementView_Update(snapshot);
+            (void)PD_GetDisplayData(&pd_snapshot);
+            MeasurementView_Update(snapshot, pd_snapshot);
         }
 
         lv_timer_handler();
@@ -376,15 +402,16 @@ void ADCTask(void *argument)
 
 enum
 {
-    PD_POLL_TICKS          = 2U,
-    PD_VBUS_TIMEOUT_TICKS  = 1600U,
-    PD_TX_TIMEOUT_TICKS    = 15U,
-    PD_ACCEPT_WAIT_TICKS   = 35U,
-    PD_PS_RDY_WAIT_TICKS   = 550U,
-    PPS_REFRESH_MAX_TICKS  = 9000U,
-    PD_RETRY_DELAY_TICKS   = 120U,
-    PD_RETRY_MAX_TICKS     = 1000U,
-    PD_MAX_WAIT_RETRIES    = 2U,
+    PD_POLL_TICKS                   = 2U,
+    PD_VBUS_TIMEOUT_TICKS           = 1600U,
+    PD_VBUS_LOSS_DEBOUNCE_TICKS     = 50U,
+    PD_TX_TIMEOUT_TICKS             = 15U,
+    PD_ACCEPT_WAIT_TICKS            = 35U,
+    PD_PS_RDY_WAIT_TICKS            = 550U,
+    PPS_REFRESH_MAX_TICKS           = 9000U,
+    PD_RETRY_DELAY_TICKS            = 120U,
+    PD_RETRY_MAX_TICKS              = 1000U,
+    PD_MAX_WAIT_RETRIES             = 2U,
 };
 
 /* Data 与 Control 分别按对象数区分，两类消息可以有相同的类型值。 */
@@ -425,7 +452,7 @@ static uint32_t PD_BuildPpsRdo(const FUSB302_Packet_t *packet)
 
     for (uint8_t i = 0U; i < packet->object_count; ++i)
     {
-        uint32_t apdo = packet->data_objects[i];
+        uint32_t apdo = packet->data_objects[i];//充电头返回的报文数据内容为 PPS可编程电源挡位
         /* 源端 APDO 的电压单位为 100 mV，电流单位为 50 mA。 */
         uint32_t min_mv = ((apdo >> 8U) & 0xFFU) * 100U;
         uint32_t max_mv = ((apdo >> 17U) & 0xFFU) * 100U;
@@ -452,8 +479,10 @@ static bool PD_RunPpsSession(void)
     uint8_t wait_retries = 0U;
     uint32_t state_tick = osKernelGetTickCount();
     uint32_t request_tick = 0U;
+    uint32_t vbus_low_tick = 0U;
     uint32_t rdo = 0U;
     bool vbus_seen = false;
+    bool vbus_low_active = false;
     bool have_contract = false;
 
     for (;;)
@@ -465,13 +494,30 @@ static bool PD_RunPpsSession(void)
         }
         if (status.hard_reset)
         {
+            PD_SetDisplayData(PD_DISPLAY_REQUESTING, 0U);
             return FUSB302_ResetPd() == HAL_OK;
         }
 
         uint32_t now = osKernelGetTickCount();
         if (!status.vbus_ok)
         {
-            if (vbus_seen || (uint32_t)(now - state_tick) >= PD_VBUS_TIMEOUT_TICKS)
+            if (!vbus_seen)
+            {
+                if ((uint32_t)(now - state_tick) >= PD_VBUS_TIMEOUT_TICKS)
+                {
+                    return false;
+                }
+                osDelay(PD_POLL_TICKS);
+                continue;
+            }
+
+            /* 已建立会话后允许 VBUS 短时下陷，连续超时才判定掉电。 */
+            if (!vbus_low_active)
+            {
+                vbus_low_tick = now;
+                vbus_low_active = true;
+            }
+            if ((uint32_t)(now - vbus_low_tick) >= PD_VBUS_LOSS_DEBOUNCE_TICKS)
             {
                 return false;
             }
@@ -479,6 +525,7 @@ static bool PD_RunPpsSession(void)
             continue;
         }
         vbus_seen = true;
+        vbus_low_active = false;
 
         if (state == PD_WAIT_TX)
         {
@@ -529,6 +576,7 @@ static bool PD_RunPpsSession(void)
                 if (!control && type == PD_DATA_SOURCE_CAP)
                 {
                     /* 新公告会改变对象位置，后续请求以最新列表为准。 */
+                    PD_SetDisplayData(PD_DISPLAY_SOURCE_CAP, 0U);
                     rdo = PD_BuildPpsRdo(&packet);
                     send_request = rdo != 0U;
                     wait_retries = 0U;
@@ -559,6 +607,7 @@ static bool PD_RunPpsSession(void)
                     have_contract = true;
                     wait_retries = 0U;
                     state = PD_PPS_READY;
+                    PD_SetDisplayData(PD_DISPLAY_PPS_READY, PPS_TARGET_MV);
                 }
             }
         }
@@ -592,8 +641,10 @@ static bool PD_RunPpsSession(void)
         {
             if (FUSB302_SendRequestRdo(rdo, PD_SPEC_REV_30, tx_id) != HAL_OK)
             {
+                PD_SetDisplayData(PD_DISPLAY_ERROR, 0U);
                 return false;
             }
+            PD_SetDisplayData(PD_DISPLAY_REQUESTING, 0U);
             state_tick = osKernelGetTickCount();
             state = PD_WAIT_TX;
         }
@@ -604,15 +655,28 @@ static bool PD_RunPpsSession(void)
 
 void PDTask(void *argument)
 {
+    bool initial_start = true;
+
     (void)argument;
 
     for (;;)
     {
-        /* 联调时由 USB3 供电，让 MCU 在 USB2 的 VBUS 撤掉时继续运行。 */
-        HAL_GPIO_WritePin(GPIOB, GPIO_PIN_10, GPIO_PIN_RESET);
-        osDelay(200U); /* 留给源端检测断开并撤掉旧合约的时间。 */
+        PD_SetDisplayData(PD_DISPLAY_IDLE, 0U);
+        if (initial_start)
+        {
+            /* 首次启动直接接通 CC，避免上游断电后 MCU 无法继续运行。 */
+            HAL_GPIO_WritePin(GPIOB, GPIO_PIN_10, GPIO_PIN_SET);
+            initial_start = false;
+        }
+        else
+        {
+            /* 会话恢复时仍先断开 CC，让源端重新识别 Sink。 */
+            HAL_GPIO_WritePin(GPIOB, GPIO_PIN_10, GPIO_PIN_RESET);
+            osDelay(200U);
+        }
         if (FUSB302_StartSinkDetection() != HAL_OK)
         {
+            PD_SetDisplayData(PD_DISPLAY_ERROR, 0U);
             continue;
         }
         HAL_GPIO_WritePin(GPIOB, GPIO_PIN_10, GPIO_PIN_SET);
@@ -624,6 +688,7 @@ void PDTask(void *argument)
             {
                 if (FUSB302_ConfigurePdRx(togss) == HAL_OK)
                 {
+                    PD_SetDisplayData(PD_DISPLAY_CC_ATTACHED, 0U);
                     while (PD_RunPpsSession())
                     {
                         /* 对端 Hard Reset 后重新等 Source_Capabilities。 */

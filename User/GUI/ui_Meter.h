@@ -28,6 +28,8 @@ extern lv_obj_t * ui_CurrentLabel;
 extern lv_obj_t * ui_CurrentUnit;
 extern lv_obj_t * ui_CurrentValue;
 extern lv_obj_t * ui_MeasurementStatus;
+extern lv_obj_t * ui_PdSignalValue;
+extern lv_obj_t * ui_PdVoltageValue;
 // CUSTOM VARIABLES
 
 #ifdef __cplusplus

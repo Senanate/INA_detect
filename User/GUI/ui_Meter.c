@@ -21,6 +21,8 @@ lv_obj_t * ui_CurrentLabel = NULL;
 lv_obj_t * ui_CurrentUnit = NULL;
 lv_obj_t * ui_CurrentValue = NULL;
 lv_obj_t * ui_MeasurementStatus = NULL;
+lv_obj_t * ui_PdSignalValue = NULL;
+lv_obj_t * ui_PdVoltageValue = NULL;
 // event funtions
 
 // build funtions
@@ -37,9 +39,9 @@ void ui_Meter_screen_init(void)
     lv_obj_set_style_pad_bottom(ui_Meter, 0, (lv_style_selector_t)LV_PART_MAIN | LV_STATE_DEFAULT);
 
     ui_Heading = lv_label_create(ui_Meter);
-    lv_obj_set_width(ui_Heading, 120);
+    lv_obj_set_width(ui_Heading, 54);
     lv_obj_set_height(ui_Heading, LV_SIZE_CONTENT);    /// 1
-    lv_obj_set_x(ui_Heading, 12);
+    lv_obj_set_x(ui_Heading, 6);
     lv_obj_set_y(ui_Heading, 12);
     lv_label_set_long_mode(ui_Heading, LV_LABEL_LONG_CLIP);
     lv_label_set_text(ui_Heading, "电流表");
@@ -49,9 +51,9 @@ void ui_Meter_screen_init(void)
     lv_obj_set_style_text_font(ui_Heading, &ui_font_MeterCn16, (lv_style_selector_t)LV_PART_MAIN | LV_STATE_DEFAULT);
 
     ui_Range = lv_label_create(ui_Meter);
-    lv_obj_set_width(ui_Range, 100);
+    lv_obj_set_width(ui_Range, 36);
     lv_obj_set_height(ui_Range, LV_SIZE_CONTENT);    /// 1
-    lv_obj_set_x(ui_Range, 128);
+    lv_obj_set_x(ui_Range, 198);
     lv_obj_set_y(ui_Range, 12);
     lv_label_set_long_mode(ui_Range, LV_LABEL_LONG_CLIP);
     lv_label_set_text(ui_Range, "HIGH RANGE");
@@ -59,6 +61,38 @@ void ui_Meter_screen_init(void)
     lv_obj_set_style_text_opa(ui_Range, 255, (lv_style_selector_t)LV_PART_MAIN | LV_STATE_DEFAULT);
     lv_obj_set_style_text_align(ui_Range, LV_TEXT_ALIGN_RIGHT, (lv_style_selector_t)LV_PART_MAIN | LV_STATE_DEFAULT);
     lv_obj_set_style_text_font(ui_Range, &lv_font_montserrat_14, (lv_style_selector_t)LV_PART_MAIN | LV_STATE_DEFAULT);
+
+    ui_PdSignalValue = lv_label_create(ui_Meter);
+    lv_obj_set_width(ui_PdSignalValue, 68);
+    lv_obj_set_height(ui_PdSignalValue, LV_SIZE_CONTENT);
+    lv_obj_set_x(ui_PdSignalValue, 62);
+    lv_obj_set_y(ui_PdSignalValue, 12);
+    lv_label_set_long_mode(ui_PdSignalValue, LV_LABEL_LONG_CLIP);
+    lv_label_set_text(ui_PdSignalValue, "PD: WAIT");
+    lv_obj_set_style_text_color(ui_PdSignalValue, lv_color_hex(0xF4C36A),
+                                (lv_style_selector_t)LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_text_opa(ui_PdSignalValue, 255,
+                              (lv_style_selector_t)LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_text_align(ui_PdSignalValue, LV_TEXT_ALIGN_LEFT,
+                                (lv_style_selector_t)LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_text_font(ui_PdSignalValue, &lv_font_montserrat_14,
+                               (lv_style_selector_t)LV_PART_MAIN | LV_STATE_DEFAULT);
+
+    ui_PdVoltageValue = lv_label_create(ui_Meter);
+    lv_obj_set_width(ui_PdVoltageValue, 64);
+    lv_obj_set_height(ui_PdVoltageValue, LV_SIZE_CONTENT);
+    lv_obj_set_x(ui_PdVoltageValue, 132);
+    lv_obj_set_y(ui_PdVoltageValue, 12);
+    lv_label_set_long_mode(ui_PdVoltageValue, LV_LABEL_LONG_CLIP);
+    lv_label_set_text(ui_PdVoltageValue, "PPS --");
+    lv_obj_set_style_text_color(ui_PdVoltageValue, lv_color_hex(0x6CE8BB),
+                                (lv_style_selector_t)LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_text_opa(ui_PdVoltageValue, 255,
+                              (lv_style_selector_t)LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_text_align(ui_PdVoltageValue, LV_TEXT_ALIGN_RIGHT,
+                                (lv_style_selector_t)LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_obj_set_style_text_font(ui_PdVoltageValue, &lv_font_montserrat_14,
+                               (lv_style_selector_t)LV_PART_MAIN | LV_STATE_DEFAULT);
 
     ui_PowerCard = lv_obj_create(ui_Meter);
     lv_obj_set_width(ui_PowerCard, 229);

@@ -3,6 +3,7 @@
 
 #include "key.h"
 #include "measurement.h"
+#include "User_Tasks.h"
 
 /**
  * @brief 创建 SquareLine 设置页，绑定高亮行并同步初始值。
@@ -26,7 +27,8 @@ uint32_t MeasurementView_RefreshIntervalMs(void);
 /**
  * @brief 更新测量读数和状态。须在 ui_init() 后由 GUI 任务调用。
  * @param measurement 本次采样快照，异常状态时用占位符替换读数。
+ * @param pd_data 当前 PD 识别阶段和已经确认的 PPS 电压。
  */
-void MeasurementView_Update(measurement_t measurement);
+void MeasurementView_Update(measurement_t measurement, pd_display_data_t pd_data);
 
 #endif
