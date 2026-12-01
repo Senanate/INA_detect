@@ -4,7 +4,17 @@
 #include <stdbool.h>
 #include "adc.h"
 
+/**
+ * @brief 周期扫描按键，并将按键事件发送给界面任务。
+ * @param argument 任务参数，当前未使用。
+ */
 void KeyTask(void *argument);
+
+/**
+ * @brief 初始化并运行 LCD/LVGL 界面任务。
+ * @param argument 任务参数，当前未使用。
+ * @note LVGL 对象的创建、事件处理和刷新均由该任务执行。
+ */
 void LCDTestTask(void *argument);
 
 //ADC采集任务用到变量

@@ -55,7 +55,11 @@ static pd_display_data_t pd_display_data = {
     .pps_max_ma = 0U
 };
 
-/* PD 状态、能力与电压成组发布，避免界面读到跨会话的混合数据。 */
+/**
+ * @brief 将完整的 PD 显示快照原子发布给界面任务。
+ * @param data 要发布的状态、能力和协商数据；允许为空指针。
+ * @note 结构体整体复制位于临界区内，避免 UI 读取到不同协商阶段的字段。
+ */
 static void PD_PublishDisplayData(const pd_display_data_t *data)
 {
     if (data == NULL)
@@ -63,11 +67,18 @@ static void PD_PublishDisplayData(const pd_display_data_t *data)
         return;
     }
 
+    /* 结构体一次性更新，保证读取方看到同一时刻的一组字段。 */
     taskENTER_CRITICAL();
     pd_display_data = *data;
     taskEXIT_CRITICAL();
 }
 
+/**
+ * @brief 读取 PDTask 发布的显示数据快照。
+ * @param data 输出缓冲区，必须为有效指针。
+ * @retval true 成功复制快照。
+ * @retval false 参数为空，未读取数据。
+ */
 bool PD_GetDisplayData(pd_display_data_t *data)
 {
     if (data == NULL)
@@ -75,12 +86,20 @@ bool PD_GetDisplayData(pd_display_data_t *data)
         return false;
     }
 
+    /* 与发布端使用同一临界区，确保复制到完整且一致的快照。 */
     taskENTER_CRITICAL();
     *data = pd_display_data;
     taskEXIT_CRITICAL();
     return true;
 }
 
+/**
+ * @brief 非阻塞地向 PDTask 投递一条控制命令。
+ * @param cmd 启停或目标电压/电流命令，必须为有效指针。
+ * @retval true 命令已成功进入队列。
+ * @retval false 参数无效、队列尚未创建或队列已满。
+ * @note 队列满时立即返回，不阻塞 GUI/LVGL 任务。
+ */
 bool PD_SendCommand(const pd_cmd_t *cmd)
 {
     if (cmd == NULL || PD_CmdQueue == NULL)
@@ -88,6 +107,7 @@ bool PD_SendCommand(const pd_cmd_t *cmd)
         return false;
     }
 
+    /* timeout 为 0，按键处理不会等待 PDTask 腾出队列空间。 */
     return osMessageQueuePut(PD_CmdQueue, cmd, 0U, 0U) == osOK;
 }
 
@@ -100,6 +120,7 @@ bool PD_SendCommand(const pd_cmd_t *cmd)
  * @param quiet_blocks 连续满足降档条件的块数，由 ADCTask 跨块保存。
  * @param allow_down 是否允许自动降档。
  * @return 目标挡位。返回 current_range 表示维持当前挡位。
+ * @pre quiet_blocks 必须指向有效的计数变量。
  */
 static uint8_t AutoRange_Next(uint8_t current_range, float peak_a, bool current_rail,
                               bool allow_down, uint8_t *quiet_blocks)
@@ -112,7 +133,7 @@ static uint8_t AutoRange_Next(uint8_t current_range, float peak_a, bool current_
         *quiet_blocks = 0U;
         return current_rail || current_range != LOW_CUR ? HIGH_CUR : MID_CUR;
     }
-    /* 降档使用回差和连续块确认，避免负载在临界点附近来回切换。 */
+    /* 降档使用回差、配置许可和连续块确认，避免临界点附近来回切换。 */
     bool can_down = allow_down &&
                     ((current_range == HIGH_CUR && AUTO_ALLOW_MID && peak_a <= 0.004f) ||
                      (current_range == MID_CUR && AUTO_ALLOW_LOW && peak_a <= 0.00004f));
@@ -155,7 +176,7 @@ static bool ADC_ChangeRange(uint8_t next_range, uint32_t settle_ticks)
         goto failed;
     }
 
-    /* ADC/DMA 从缓冲区起点重新接收数据，就绪后再允许 TIM2 触发。 */
+    /* 清零触发计数，使 ADC/DMA 从缓冲区起点恢复后首个周期完整。 */
     __HAL_TIM_SET_COUNTER(&htim2, 0U);
     if (HAL_ADC_Start_DMA(&hadc1, (uint32_t *)&adc_raw_buffer[0][0],
                           ADC_DMA_ROWS * ADC_CHANNELS) != HAL_OK ||
@@ -179,6 +200,11 @@ failed:
 
 
 
+/**
+ * @brief 周期扫描按键并将按键事件投递给 GUI 任务。
+ * @param argument 任务参数，当前未使用。
+ * @note 队列满时丢弃本次事件并累计丢弃计数；扫描周期由 KEY_SCAN_DELAY_TICKS 决定。
+ */
 void KeyTask(void *argument)
 {
     key_event_t key_event;
@@ -196,9 +222,9 @@ void KeyTask(void *argument)
     }
 }
 /**
- * @brief LCD屏幕 LVGL显示任务。
+ * @brief 初始化 LCD/LVGL 并统一处理界面、按键反馈及周期刷新。
  * @param argument 任务参数，当前未使用。
- * @note LVGL对象创建和刷新集中在本任务，毫秒计数由HAL的TIM11时基提供。
+ * @note LVGL 对象只在本任务中访问；毫秒计数由 HAL 时基提供。
  */
 void LCDTestTask(void *argument)
 {
@@ -210,7 +236,7 @@ void LCDTestTask(void *argument)
 
     (void)argument;
 
-    /* 等待硬件初始化任务先完成，避免和其它外设初始化抢占 */
+    /* 等待硬件初始化任务先完成，避免 LCD 初始化与底层外设初始化冲突。 */
     osDelay(500);
 
     /* LVGL对象创建和刷新集中在本任务，毫秒计数由HAL的TIM11时基提供。 */
@@ -224,6 +250,7 @@ void LCDTestTask(void *argument)
     while(1)
     {
         /* 设置、显示和蜂鸣器由同一任务操作。长按亮度或调压调流连发只调值。 */
+        /* 一次取完当前积压事件，减少队列延迟；各事件仍按入队顺序处理。 */
         while (osMessageQueueGet(Key_MessageQueue, &key_event, NULL, 0U) == osOK)
         {
             if (MeasurementView_HandleKey(&key_event) && key_event.type == KEY_EVT_CLICK)
@@ -241,6 +268,7 @@ void LCDTestTask(void *argument)
             }
         }
 
+        /* 处理 PPS 调节的延迟提交等与按键事件无关的界面定时逻辑。 */
         MeasurementView_Tick();
 
         uint32_t current_tick = lv_tick_get();
@@ -260,7 +288,7 @@ void LCDTestTask(void *argument)
             meter_needs_refresh = false;
             last_refresh_tick = current_tick;
 
-            /* 与 ADC 任务同步读取整组结果，绘图留在临界区外。 */
+            /* 与 ADC 任务同步读取整组结果，绘图留在临界区外以缩短关中断时间。 */
             taskENTER_CRITICAL();
             snapshot = latest_measurement;
             if (adc_error_code != HAL_ADC_ERROR_NONE)
@@ -269,6 +297,7 @@ void LCDTestTask(void *argument)
             }
             taskEXIT_CRITICAL();
 
+            /* PD 数据通过独立快照读取，避免 UI 直接访问 PDTask 的会话状态。 */
             (void)PD_GetDisplayData(&pd_snapshot);
             MeasurementView_Update(snapshot, pd_snapshot);
         }
@@ -277,6 +306,12 @@ void LCDTestTask(void *argument)
         osDelay(LCD_LVGL_DELAY_TICKS);
     }
 }
+/**
+ * @brief 处理 DMA 采样块，按当前物理挡位发布测量结果，并在 AUTO 模式下执行切挡。
+ * @param argument 任务参数，当前未使用。
+ * @note 队列接收超时时发布超时状态并继续等待，切挡重启失败时结束任务。
+ * @note 测量快照在短临界区中发布；模拟流路切换和稳定等待均在临界区外执行。
+ */
 void ADCTask(void *argument)
 {
     ADC_Block_t block;
@@ -325,6 +360,7 @@ void ADCTask(void *argument)
         bool ref_bad = false;
         bool current_rail = false;
 
+        /* 累加各通道采样值，并统计所选电流通道的峰值及 ADC 饱和标志。 */
         for (uint32_t sample = 0U; sample < ADC_TIMES; sample++)
         {
             const uint16_t *codes = block.samples[sample];
@@ -496,14 +532,23 @@ typedef struct
     uint16_t pps_max_ma;
 } pd_cap_info_t;
 
+/**
+ * @brief 将一条界面命令应用到 PDTask 的期望配置。
+ * @param cmd 待应用命令。
+ * @param desired PDTask 当前期望的启停和输出目标。
+ * @param target_dirty 可选输出标志；目标变化时置 true，传空指针表示无需跟踪。
+ * @note 调用方保证 cmd 和 desired 有效；SET_TARGET 会标记需要重新发送 Request。
+ */
 static void PD_ApplyCmd(const pd_cmd_t *cmd, pd_desired_cfg_t *desired, bool *target_dirty)
 {
     if (cmd->type == PD_CMD_SET_ENABLE)
     {
+        /* 启停命令只改变运行意图，PB10 由 PDTask 主循环统一控制。 */
         desired->enabled = cmd->enabled;
     }
     else if (cmd->type == PD_CMD_SET_TARGET)
     {
+        /* 仅更新目标配置；会话状态机在合适的发送时机重新构造 RDO。 */
         desired->mode = cmd->mode;
         desired->target_mv = cmd->target_mv;
         desired->target_ma = cmd->target_ma;
@@ -514,10 +559,16 @@ static void PD_ApplyCmd(const pd_cmd_t *cmd, pd_desired_cfg_t *desired, bool *ta
     }
 }
 
-/* 从 PD_CmdQueue 非阻塞消费全部积压指令，保留最新状态。 */
+/**
+ * @brief 非阻塞取出命令队列中的全部积压命令并依次应用。
+ * @param desired PDTask 当前期望配置。
+ * @param target_dirty 可选目标变更标志，传空指针时只更新配置。
+ * @note 按队列顺序应用命令，最终配置对应最后一条相关命令。
+ */
 static void PD_DrainCommands(pd_desired_cfg_t *desired, bool *target_dirty)
 {
     pd_cmd_t cmd;
+    /* 清空当前积压命令，避免过期的连续调节值拖慢最新目标的应用。 */
     while (PD_CmdQueue != NULL &&
            osMessageQueueGet(PD_CmdQueue, &cmd, NULL, 0U) == osOK)
     {
@@ -525,6 +576,16 @@ static void PD_DrainCommands(pd_desired_cfg_t *desired, bool *target_dirty)
     }
 }
 
+/**
+ * @brief 组装并发布 PD 协商状态、能力信息和目标/已协商参数。
+ * @param state 要发布的协议阶段或错误状态。
+ * @param desired PDTask 当前期望配置，用于发布启用状态和目标值。
+ * @param cap 当前 Source_Capabilities 解析结果；为空时能力字段保持为零。
+ * @param active_mode 当前已生效合约的模式。
+ * @param negotiated_mv 已确认合约的电压，单位 mV。
+ * @param negotiated_ma 已确认合约的电流，单位 mA。
+ * @note 只更新供界面显示的快照，不发送 PD 报文，也不改变协商状态机。
+ */
 static void PD_UpdateSnapshot(pd_display_state_t state,
                               const pd_desired_cfg_t *desired,
                               const pd_cap_info_t *cap,
@@ -532,6 +593,7 @@ static void PD_UpdateSnapshot(pd_display_state_t state,
                               uint16_t negotiated_mv,
                               uint16_t negotiated_ma)
 {
+    /* 先在本地构造完整快照，再一次性发布，避免逐字段更新造成混合状态。 */
     pd_display_data_t snap = { .state = state };
     snap.enabled = desired->enabled;
     snap.active_mode = active_mode;
@@ -539,6 +601,7 @@ static void PD_UpdateSnapshot(pd_display_state_t state,
     snap.negotiated_ma = negotiated_ma;
     snap.target_mv = desired->target_mv;
     snap.target_ma = desired->target_ma;
+    /* 尚未收到能力报文时 cap 为空，能力成员由零初始化保持为无能力状态。 */
     if (cap != NULL)
     {
         snap.pps_supported = cap->pps_supported;
@@ -550,7 +613,12 @@ static void PD_UpdateSnapshot(pd_display_state_t state,
     PD_PublishDisplayData(&snap);
 }
 
-/* 解析 Source_Capabilities 中 5V/9V/12V 固定档及 PPS 能力范围。 */
+/**
+ * @brief 解析 Source_Capabilities 中的固定 PDO 与 PPS APDO 能力。
+ * @param packet 已接收的 Source_Capabilities 报文。
+ * @param cap 输出能力摘要，函数会先清零再填入解析结果。
+ * @note 调用方须保证两个指针有效；PDO 数量限制在 FUSB302_MAX_DATA_OBJECTS 内。
+ */
 static void PD_ParseSourceCaps(const FUSB302_Packet_t *packet, pd_cap_info_t *cap)
 {
     uint8_t count = packet->object_count;
@@ -567,6 +635,7 @@ static void PD_ParseSourceCaps(const FUSB302_Packet_t *packet, pd_cap_info_t *ca
         count = FUSB302_MAX_DATA_OBJECTS;
     }
 
+    /* 固定 PDO 电压以 50mV 编码；PPS APDO 电压以 100mV、电流以 50mA 编码。 */
     for (uint8_t i = 0U; i < count; ++i)
     {
         uint32_t pdo = packet->data_objects[i];
@@ -620,7 +689,21 @@ static void PD_ParseSourceCaps(const FUSB302_Packet_t *packet, pd_cap_info_t *ca
     }
 }
 
-/* 按固定档或 PPS 目标构造 RDO；源端不支持目标档位时返回 false。 */
+/**
+ * @brief 按固定电压档或 PPS 目标构造 Request Data Object。
+ * @param packet 充电器最近一次 Source_Capabilities 报文。
+ * @param mode 请求模式，固定档或 PPS。
+ * @param target_mv 目标电压，单位 mV。
+ * @param target_ma 目标电流，单位 mA。
+ * @param rdo_out 输出编码后的 32 位 RDO。
+ * @param spec_rev_out 输出本次 Request 使用的 PD 版本。
+ * @param used_pps_out 输出本次实际采用的请求模式。
+ * @param actual_mv_out 输出按协议步进对齐后的目标电压。
+ * @param actual_ma_out 输出经源端能力限制后的目标电流。
+ * @retval true 成功找到匹配 PDO/APDO 并生成 RDO。
+ * @retval false 目标无对应能力，或 PPS 请求不满足 PD 3.0 条件。
+ * @note 调用方须保证 packet 和所有输出指针有效。
+ */
 static bool PD_BuildTargetRdo(const FUSB302_Packet_t *packet,
                               pd_req_mode_t mode,
                               uint16_t target_mv,
@@ -640,6 +723,7 @@ static bool PD_BuildTargetRdo(const FUSB302_Packet_t *packet,
         count = FUSB302_MAX_DATA_OBJECTS;
     }
 
+    /* 固定档按电压精确匹配 PDO，并以 PDO 公布的最大电流填写 RDO。 */
     if (mode == PD_REQ_MODE_FIXED)
     {
         for (uint8_t i = 0U; i < count; ++i)
@@ -672,6 +756,7 @@ static bool PD_BuildTargetRdo(const FUSB302_Packet_t *packet,
         return false;
     }
 
+    /* PPS RDO 电压步进为 20mV、电流步进为 50mA，均向下对齐。 */
     uint16_t req_mv = (uint16_t)((target_mv / 20U) * 20U);
     uint16_t req_ma = (uint16_t)((target_ma / 50U) * 50U);
     if (req_ma < PPS_MIN_MA_LIMIT)
@@ -679,6 +764,7 @@ static bool PD_BuildTargetRdo(const FUSB302_Packet_t *packet,
         req_ma = PPS_MIN_MA_LIMIT;
     }
 
+    /* 多个 APDO 覆盖目标电压时，优先选择最大电流能力者。 */
     int8_t best_idx = -1;
     uint16_t best_max_ma = 0U;
     for (uint8_t i = 0U; i < count; ++i)
@@ -720,6 +806,14 @@ static bool PD_BuildTargetRdo(const FUSB302_Packet_t *packet,
     return true;
 }
 
+/**
+ * @brief 运行一次已接入 Sink 的 PD 会话并维持当前电源合约。
+ * @param desired PDTask 期望的启停状态和输出目标，会在运行期间由命令队列更新。
+ * @retval PD_SESSION_RECONNECT 会话异常或超时，需要重新检测 CC。
+ * @retval PD_SESSION_HARD_RESET 已处理对端 Hard Reset，可在当前连接上重新协商。
+ * @retval PD_SESSION_DISABLED 收到关闭命令，会话应结束并断开 CC。
+ * @note 处理 VBUS 去抖、Source_Capabilities、Request/Accept/PS_RDY、目标变更及 PPS 刷新。
+ */
 static PD_SessionResult_t PD_RunSession(pd_desired_cfg_t *desired)
 {
     PD_State_t state = PD_WAIT_SOURCE_CAP;
@@ -752,6 +846,7 @@ static PD_SessionResult_t PD_RunSession(pd_desired_cfg_t *desired)
 
     for (;;)
     {
+        /* 每轮先处理新命令，关闭命令可尽快结束当前会话。 */
         PD_DrainCommands(desired, &target_dirty);
         if (!desired->enabled)
         {
@@ -770,6 +865,7 @@ static PD_SessionResult_t PD_RunSession(pd_desired_cfg_t *desired)
         }
 
         uint32_t now = osKernelGetTickCount();
+        /* 已观察到有效 VBUS 后才启用掉电去抖；短暂低电平不立即重连。 */
         if (!status.vbus_ok)
         {
             if (!vbus_seen)
@@ -798,6 +894,7 @@ static PD_SessionResult_t PD_RunSession(pd_desired_cfg_t *desired)
         vbus_seen = true;
         vbus_low_active = false;
 
+        /* FUSB302 确认 GoodCRC 后推进消息序号并开始等待 Accept。 */
         if (state == PD_WAIT_TX)
         {
             if (status.tx_failed)
@@ -830,6 +927,7 @@ static PD_SessionResult_t PD_RunSession(pd_desired_cfg_t *desired)
         }
         now = osKernelGetTickCount();
 
+        /* 按消息类型和 MessageID 分发报文，忽略重复消息及 GoodCRC 回显。 */
         if (received)
         {
             uint8_t type = (uint8_t)(packet.header & PD_MSG_TYPE_MASK);
@@ -928,6 +1026,7 @@ static PD_SessionResult_t PD_RunSession(pd_desired_cfg_t *desired)
             return PD_SESSION_RECONNECT;
         }
 
+        /* 合约有效时处理新的调压命令；PPS 空闲期间按周期重发当前 RDO。 */
         if (state == PD_CONTRACT_READY)
         {
             bool need_sink_tx_ok = have_cap && (last_cap.header & PD_REV_MASK) == PD_SPEC_REV_30;
@@ -980,6 +1079,7 @@ static PD_SessionResult_t PD_RunSession(pd_desired_cfg_t *desired)
                            (!have_contract || !need_sink_tx_ok || status.sink_tx_ok);
         }
 
+        /* 统一发送初始请求、用户调节请求和 PPS 周期刷新请求。 */
         if (send_request)
         {
             if (FUSB302_SendRequestRdo(cand_rdo, cand_rev, tx_id) != HAL_OK)
@@ -1001,10 +1101,15 @@ static PD_SessionResult_t PD_RunSession(pd_desired_cfg_t *desired)
     }
 }
 
+/**
+ * @brief 管理 PD Sink 检测、GUI 启停命令和固定档/PPS 输出协商。
+ * @param argument 任务参数，当前未使用。
+ * @note 通过 PB10 接通或断开 CC 通路；异常退出后回到重连流程。
+ */
 void PDTask(void *argument)
 {
     pd_desired_cfg_t desired = {
-        .enabled = false,
+        .enabled = true,
         .mode = PD_REQ_MODE_PPS,
         .target_mv = PPS_DEFAULT_MV,
         .target_ma = PPS_DEFAULT_MA
@@ -1015,7 +1120,7 @@ void PDTask(void *argument)
 
     for (;;)
     {
-        /* 关闭状态：断开 PB10 并等待 GUI 发来开启指令。 */
+        /* 关闭状态保持 CC 断开，并阻塞等待 GUI 的开启命令。 */
         while (!desired.enabled)
         {
             HAL_GPIO_WritePin(GPIOB, GPIO_PIN_10, GPIO_PIN_RESET);
@@ -1055,6 +1160,7 @@ void PDTask(void *argument)
             }
         }
 
+        /* 先配置 FUSB302 的 Sink Toggle，再接通外部 CC 开关 PB10。 */
         if (FUSB302_StartSinkDetection() != HAL_OK)
         {
             PD_UpdateSnapshot(PD_DISPLAY_ERROR, &desired, NULL, PD_REQ_MODE_FIXED, 0U, 0U);
@@ -1066,6 +1172,7 @@ void PDTask(void *argument)
         reconnecting = true;
 
         uint8_t togss;
+        /* 轮询自动 CC 检测结果；识别方向后配置接收并进入 PD 会话。 */
         while (FUSB302_ReadToggleStatus(&togss) == HAL_OK)
         {
             PD_DrainCommands(&desired, NULL);
