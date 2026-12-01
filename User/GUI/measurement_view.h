@@ -6,7 +6,7 @@
 #include "User_Tasks.h"
 
 /**
- * @brief 创建 SquareLine 设置页，绑定高亮行并同步初始值。
+ * @brief 创建 SquareLine 设置页与 PPS 控制页，绑定高亮项并同步初始值。
  * @note 在 ui_init() 后由 GUI 任务调用一次。主页提示创建失败时进入 Error_Handler()。
  */
 void MeasurementView_Init(void);
@@ -18,16 +18,21 @@ void MeasurementView_Init(void);
  */
 bool MeasurementView_HandleKey(const key_event_t *event);
 
+/**
+ * @brief 周期处理延迟提交（如长按连续调压松手后下发最终目标），由 GUI 任务每次循环调用。
+ */
+void MeasurementView_Tick(void);
+
 /** @return 按键音开启时返回 true，关闭时返回 false。由 GUI 任务读取。 */
 bool MeasurementView_KeySoundEnabled(void);
 
-/** @return 测量主页读取快照的时间间隔，单位为毫秒。 */
+/** @return 测量主页与控制页读取快照的时间间隔，单位为毫秒。 */
 uint32_t MeasurementView_RefreshIntervalMs(void);
 
 /**
- * @brief 更新测量读数和状态。须在 ui_init() 后由 GUI 任务调用。
+ * @brief 更新当前激活页面的测量读数与 PD 状态。须在 ui_init() 后由 GUI 任务调用。
  * @param measurement 本次采样快照，异常状态时用占位符替换读数。
- * @param pd_data 当前 PD 识别阶段和已经确认的 PPS 电压。
+ * @param pd_data 当前 PD 识别阶段、能力范围及协商参数。
  */
 void MeasurementView_Update(measurement_t measurement, pd_display_data_t pd_data);
 

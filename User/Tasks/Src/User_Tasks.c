@@ -40,14 +40,31 @@ volatile uint32_t adc_timeout_count = 0U;
 static volatile uint32_t key_queue_drop_count = 0U;
 
 static measurement_t latest_measurement;
-static pd_display_data_t pd_display_data;
+static pd_display_data_t pd_display_data = {
+    .state = PD_DISPLAY_OFF,
+    .enabled = false,
+    .pps_supported = false,
+    .fixed_mask = 0U,
+    .active_mode = PD_REQ_MODE_PPS,
+    .negotiated_mv = 0U,
+    .negotiated_ma = 0U,
+    .target_mv = 5000U,
+    .target_ma = 1000U,
+    .pps_min_mv = 0U,
+    .pps_max_mv = 0U,
+    .pps_max_ma = 0U
+};
 
-/* PD 状态和电压成组发布，避免首页读到分属两次协商的数据。 */
-static void PD_SetDisplayData(pd_display_state_t state, uint16_t negotiated_mv)
+/* PD 状态、能力与电压成组发布，避免界面读到跨会话的混合数据。 */
+static void PD_PublishDisplayData(const pd_display_data_t *data)
 {
+    if (data == NULL)
+    {
+        return;
+    }
+
     taskENTER_CRITICAL();
-    pd_display_data.state = state;
-    pd_display_data.negotiated_mv = negotiated_mv;
+    pd_display_data = *data;
     taskEXIT_CRITICAL();
 }
 
@@ -62,6 +79,16 @@ bool PD_GetDisplayData(pd_display_data_t *data)
     *data = pd_display_data;
     taskEXIT_CRITICAL();
     return true;
+}
+
+bool PD_SendCommand(const pd_cmd_t *cmd)
+{
+    if (cmd == NULL || PD_CmdQueue == NULL)
+    {
+        return false;
+    }
+
+    return osMessageQueuePut(PD_CmdQueue, cmd, 0U, 0U) == osOK;
 }
 
 /*其他功能函数*/
@@ -196,15 +223,12 @@ void LCDTestTask(void *argument)
 
     while(1)
     {
-        /* 设置、显示和蜂鸣器由同一任务操作。长按亮度连发只调值。 */
+        /* 设置、显示和蜂鸣器由同一任务操作。长按亮度或调压调流连发只调值。 */
         while (osMessageQueueGet(Key_MessageQueue, &key_event, NULL, 0U) == osOK)
         {
             if (MeasurementView_HandleKey(&key_event) && key_event.type == KEY_EVT_CLICK)
             {
-                if (key_event.id == KEY_ID_B)
-                {
-                    meter_needs_refresh = true;
-                }
+                meter_needs_refresh = true;
                 if (MeasurementView_KeySoundEnabled())
                 {
                     if (!beep_active)
@@ -217,6 +241,8 @@ void LCDTestTask(void *argument)
             }
         }
 
+        MeasurementView_Tick();
+
         uint32_t current_tick = lv_tick_get();
         if (beep_active && (!MeasurementView_KeySoundEnabled() ||
                             (uint32_t)(current_tick - beep_start_tick) >= KEY_BEEP_DURATION_MS))
@@ -225,13 +251,12 @@ void LCDTestTask(void *argument)
             beep_active = false;
         }
 
-        /* 返回主页立刻读取最新快照。无符号计数差兼容毫秒计数回绕。 */
-        if (lv_screen_active() == ui_Meter &&
-            (meter_needs_refresh ||
-             (uint32_t)(current_tick - last_refresh_tick) >= MeasurementView_RefreshIntervalMs()))
+        /* 测量页、PPS 控制页及设置页状态按刷新节拍更新；切页后立即刷新一次。 */
+        if (meter_needs_refresh ||
+            (uint32_t)(current_tick - last_refresh_tick) >= MeasurementView_RefreshIntervalMs())
         {
             measurement_t snapshot;
-            pd_display_data_t pd_snapshot = {PD_DISPLAY_IDLE, 0U};
+            pd_display_data_t pd_snapshot;
             meter_needs_refresh = false;
             last_refresh_tick = current_tick;
 
@@ -396,8 +421,9 @@ void ADCTask(void *argument)
 
 
 /* 当前工程为 1000 Hz，下面的时间单位为 RTOS tick。 */
-#define PPS_TARGET_MV          5000U
-#define PPS_TARGET_MA          1000U
+#define PPS_DEFAULT_MV         5000U
+#define PPS_DEFAULT_MA         1000U
+#define PPS_MIN_MA_LIMIT        100U
 #define PPS_REFRESH_TICKS      5000U
 
 enum
@@ -407,7 +433,7 @@ enum
     PD_VBUS_LOSS_DEBOUNCE_TICKS     = 50U,
     PD_TX_TIMEOUT_TICKS             = 15U,
     PD_ACCEPT_WAIT_TICKS            = 35U,
-    PD_PS_RDY_WAIT_TICKS            = 550U,
+    PD_PS_RDY_WAIT_TICKS            = 600U,
     PPS_REFRESH_MAX_TICKS           = 9000U,
     PD_RETRY_DELAY_TICKS            = 120U,
     PD_RETRY_MAX_TICKS              = 1000U,
@@ -430,6 +456,10 @@ enum
     PD_CTRL_SOFT_RESET     = 13U,
     PD_CTRL_NOT_SUPPORTED  = 16U,
     PD_RDO_NO_USB_SUSPEND  = 1UL << 24,
+    PD_PDO_TYPE_SHIFT      = 30U,
+    PD_PDO_TYPE_FIXED      = 0U,
+    PD_PDO_TYPE_MASK       = 0x03U,
+    PD_APDO_PPS_PREFIX     = 0xCU
 };
 
 typedef enum
@@ -438,64 +468,305 @@ typedef enum
     PD_WAIT_TX,
     PD_WAIT_ACCEPT,
     PD_WAIT_PS_RDY,
-    PD_PPS_READY,
+    PD_CONTRACT_READY,
     PD_WAIT_RETRY
 } PD_State_t;
 
-/* 返回 0 表示当前 Source_Capabilities 没有覆盖目标的 PPS APDO。 */
-static uint32_t PD_BuildPpsRdo(const FUSB302_Packet_t *packet)
+typedef enum
 {
-    if ((packet->header & PD_REV_MASK) != PD_SPEC_REV_30)
+    PD_SESSION_RECONNECT = 0,
+    PD_SESSION_HARD_RESET,
+    PD_SESSION_DISABLED
+} PD_SessionResult_t;
+
+typedef struct
+{
+    bool enabled;
+    pd_req_mode_t mode;
+    uint16_t target_mv;
+    uint16_t target_ma;
+} pd_desired_cfg_t;
+
+typedef struct
+{
+    bool pps_supported;
+    uint8_t fixed_mask;
+    uint16_t pps_min_mv;
+    uint16_t pps_max_mv;
+    uint16_t pps_max_ma;
+} pd_cap_info_t;
+
+static void PD_ApplyCmd(const pd_cmd_t *cmd, pd_desired_cfg_t *desired, bool *target_dirty)
+{
+    if (cmd->type == PD_CMD_SET_ENABLE)
     {
-        return 0U;
+        desired->enabled = cmd->enabled;
     }
-
-    for (uint8_t i = 0U; i < packet->object_count; ++i)
+    else if (cmd->type == PD_CMD_SET_TARGET)
     {
-        uint32_t apdo = packet->data_objects[i];//充电头返回的报文数据内容为 PPS可编程电源挡位
-        /* 源端 APDO 的电压单位为 100 mV，电流单位为 50 mA。 */
-        uint32_t min_mv = ((apdo >> 8U) & 0xFFU) * 100U;
-        uint32_t max_mv = ((apdo >> 17U) & 0xFFU) * 100U;
-        uint32_t max_ma = (apdo & 0x7FU) * 50U;
-
-        /* 高四位为 0xC 时，PDO 类型为 APDO，子类型为 SPR PPS。 */
-        if ((apdo >> 28U) == 0xCU && min_mv <= PPS_TARGET_MV &&
-            PPS_TARGET_MV <= max_mv && PPS_TARGET_MA <= max_ma)
+        desired->mode = cmd->mode;
+        desired->target_mv = cmd->target_mv;
+        desired->target_ma = cmd->target_ma;
+        if (target_dirty != NULL)
         {
-            /* 对象位置从 1 开始，按完整列表编号。PPS RDO 的电压单位为 20 mV。 */
-            return ((uint32_t)(i + 1U) << 28U) | PD_RDO_NO_USB_SUSPEND |
-                   ((PPS_TARGET_MV / 20U) << 9U) | (PPS_TARGET_MA / 50U);
+            *target_dirty = true;
         }
     }
-    return 0U;
 }
 
-/* true 表示对端 Hard Reset 已处理，保持 CC 接通并从头协商。 */
-static bool PD_RunPpsSession(void)
+/* 从 PD_CmdQueue 非阻塞消费全部积压指令，保留最新状态。 */
+static void PD_DrainCommands(pd_desired_cfg_t *desired, bool *target_dirty)
+{
+    pd_cmd_t cmd;
+    while (PD_CmdQueue != NULL &&
+           osMessageQueueGet(PD_CmdQueue, &cmd, NULL, 0U) == osOK)
+    {
+        PD_ApplyCmd(&cmd, desired, target_dirty);
+    }
+}
+
+static void PD_UpdateSnapshot(pd_display_state_t state,
+                              const pd_desired_cfg_t *desired,
+                              const pd_cap_info_t *cap,
+                              pd_req_mode_t active_mode,
+                              uint16_t negotiated_mv,
+                              uint16_t negotiated_ma)
+{
+    pd_display_data_t snap = { .state = state };
+    snap.enabled = desired->enabled;
+    snap.active_mode = active_mode;
+    snap.negotiated_mv = negotiated_mv;
+    snap.negotiated_ma = negotiated_ma;
+    snap.target_mv = desired->target_mv;
+    snap.target_ma = desired->target_ma;
+    if (cap != NULL)
+    {
+        snap.pps_supported = cap->pps_supported;
+        snap.fixed_mask = cap->fixed_mask;
+        snap.pps_min_mv = cap->pps_min_mv;
+        snap.pps_max_mv = cap->pps_max_mv;
+        snap.pps_max_ma = cap->pps_max_ma;
+    }
+    PD_PublishDisplayData(&snap);
+}
+
+/* 解析 Source_Capabilities 中 5V/9V/12V 固定档及 PPS 能力范围。 */
+static void PD_ParseSourceCaps(const FUSB302_Packet_t *packet, pd_cap_info_t *cap)
+{
+    uint8_t count = packet->object_count;
+    bool is_pd3 = (packet->header & PD_REV_MASK) == PD_SPEC_REV_30;
+
+    cap->pps_supported = false;
+    cap->fixed_mask = 0U;
+    cap->pps_min_mv = 0U;
+    cap->pps_max_mv = 0U;
+    cap->pps_max_ma = 0U;
+
+    if (count > FUSB302_MAX_DATA_OBJECTS)
+    {
+        count = FUSB302_MAX_DATA_OBJECTS;
+    }
+
+    for (uint8_t i = 0U; i < count; ++i)
+    {
+        uint32_t pdo = packet->data_objects[i];
+        uint32_t pdo_type = (pdo >> PD_PDO_TYPE_SHIFT) & PD_PDO_TYPE_MASK;
+
+        if (pdo_type == PD_PDO_TYPE_FIXED)
+        {
+            uint32_t mv = ((pdo >> 10U) & 0x3FFU) * 50U;
+            if (mv == 5000U)
+            {
+                cap->fixed_mask |= PD_FIXED_5V_BIT;
+            }
+            else if (mv == 9000U)
+            {
+                cap->fixed_mask |= PD_FIXED_9V_BIT;
+            }
+            else if (mv == 12000U)
+            {
+                cap->fixed_mask |= PD_FIXED_12V_BIT;
+            }
+        }
+        else if (is_pd3 && (pdo >> 28U) == PD_APDO_PPS_PREFIX)
+        {
+            uint16_t min_mv = (uint16_t)(((pdo >> 8U) & 0xFFU) * 100U);
+            uint16_t max_mv = (uint16_t)(((pdo >> 17U) & 0xFFU) * 100U);
+            uint16_t max_ma = (uint16_t)((pdo & 0x7FU) * 50U);
+
+            if (!cap->pps_supported)
+            {
+                cap->pps_supported = true;
+                cap->pps_min_mv = min_mv;
+                cap->pps_max_mv = max_mv;
+                cap->pps_max_ma = max_ma;
+            }
+            else
+            {
+                if (min_mv < cap->pps_min_mv)
+                {
+                    cap->pps_min_mv = min_mv;
+                }
+                if (max_mv > cap->pps_max_mv)
+                {
+                    cap->pps_max_mv = max_mv;
+                }
+                if (max_ma > cap->pps_max_ma)
+                {
+                    cap->pps_max_ma = max_ma;
+                }
+            }
+        }
+    }
+}
+
+/* 按固定档或 PPS 目标构造 RDO；源端不支持目标档位时返回 false。 */
+static bool PD_BuildTargetRdo(const FUSB302_Packet_t *packet,
+                              pd_req_mode_t mode,
+                              uint16_t target_mv,
+                              uint16_t target_ma,
+                              uint32_t *rdo_out,
+                              uint16_t *spec_rev_out,
+                              bool *used_pps_out,
+                              uint16_t *actual_mv_out,
+                              uint16_t *actual_ma_out)
+{
+    uint8_t count = packet->object_count;
+    uint16_t src_rev = packet->header & PD_REV_MASK;
+    uint16_t tx_rev = (src_rev == PD_SPEC_REV_30) ? PD_SPEC_REV_30 : PD_SPEC_REV_20;
+
+    if (count > FUSB302_MAX_DATA_OBJECTS)
+    {
+        count = FUSB302_MAX_DATA_OBJECTS;
+    }
+
+    if (mode == PD_REQ_MODE_FIXED)
+    {
+        for (uint8_t i = 0U; i < count; ++i)
+        {
+            uint32_t pdo = packet->data_objects[i];
+            if (((pdo >> PD_PDO_TYPE_SHIFT) & PD_PDO_TYPE_MASK) == PD_PDO_TYPE_FIXED)
+            {
+                uint32_t pdo_mv = ((pdo >> 10U) & 0x3FFU) * 50U;
+                if (pdo_mv == target_mv)
+                {
+                    /* 固定档以该档最大电流字段请求，避免产生 Capability Mismatch。 */
+                    uint32_t max_i_10ma = pdo & 0x3FFU;
+                    *rdo_out = ((uint32_t)(i + 1U) << 28U) |
+                               PD_RDO_NO_USB_SUSPEND |
+                               (max_i_10ma << 10U) |
+                               max_i_10ma;
+                    *spec_rev_out = tx_rev;
+                    *used_pps_out = false;
+                    *actual_mv_out = (uint16_t)pdo_mv;
+                    *actual_ma_out = (uint16_t)(max_i_10ma * 10U);
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    if (src_rev != PD_SPEC_REV_30)
+    {
+        return false;
+    }
+
+    uint16_t req_mv = (uint16_t)((target_mv / 20U) * 20U);
+    uint16_t req_ma = (uint16_t)((target_ma / 50U) * 50U);
+    if (req_ma < PPS_MIN_MA_LIMIT)
+    {
+        req_ma = PPS_MIN_MA_LIMIT;
+    }
+
+    int8_t best_idx = -1;
+    uint16_t best_max_ma = 0U;
+    for (uint8_t i = 0U; i < count; ++i)
+    {
+        uint32_t apdo = packet->data_objects[i];
+        uint16_t min_mv = (uint16_t)(((apdo >> 8U) & 0xFFU) * 100U);
+        uint16_t max_mv = (uint16_t)(((apdo >> 17U) & 0xFFU) * 100U);
+        uint16_t max_ma = (uint16_t)((apdo & 0x7FU) * 50U);
+
+        if ((apdo >> 28U) == PD_APDO_PPS_PREFIX &&
+            min_mv <= req_mv && req_mv <= max_mv && max_ma >= PPS_MIN_MA_LIMIT)
+        {
+            if (best_idx < 0 || max_ma > best_max_ma)
+            {
+                best_idx = (int8_t)i;
+                best_max_ma = max_ma;
+            }
+        }
+    }
+
+    if (best_idx < 0)
+    {
+        return false;
+    }
+
+    if (req_ma > best_max_ma)
+    {
+        req_ma = best_max_ma;
+    }
+
+    *rdo_out = ((uint32_t)((uint8_t)best_idx + 1U) << 28U) |
+               PD_RDO_NO_USB_SUSPEND |
+               (((uint32_t)req_mv / 20U) << 9U) |
+               ((uint32_t)req_ma / 50U);
+    *spec_rev_out = PD_SPEC_REV_30;
+    *used_pps_out = true;
+    *actual_mv_out = req_mv;
+    *actual_ma_out = req_ma;
+    return true;
+}
+
+static PD_SessionResult_t PD_RunSession(pd_desired_cfg_t *desired)
 {
     PD_State_t state = PD_WAIT_SOURCE_CAP;
+    FUSB302_Packet_t last_cap = {0};
+    pd_cap_info_t cap_info = {0};
     uint8_t tx_id = 0U;
     uint8_t last_rx_id = UINT8_MAX; /* 新会话允许接收任何有效的首个消息序号。 */
     uint8_t wait_retries = 0U;
     uint32_t state_tick = osKernelGetTickCount();
     uint32_t request_tick = 0U;
     uint32_t vbus_low_tick = 0U;
-    uint32_t rdo = 0U;
+    uint32_t active_rdo = 0U;
+    uint16_t active_rev = PD_SPEC_REV_20;
+    pd_req_mode_t active_mode = PD_REQ_MODE_FIXED;
+    uint16_t active_mv = 0U;
+    uint16_t active_ma = 0U;
+    uint32_t cand_rdo = 0U;
+    uint16_t cand_rev = PD_SPEC_REV_20;
+    pd_req_mode_t cand_mode = PD_REQ_MODE_FIXED;
+    uint16_t cand_mv = 0U;
+    uint16_t cand_ma = 0U;
+    bool cand_is_pps = false;
+    bool pending_is_refresh = false;
+    bool target_dirty = false;
+    bool have_cap = false;
     bool vbus_seen = false;
     bool vbus_low_active = false;
     bool have_contract = false;
+    bool contract_is_pps = false;
 
     for (;;)
     {
+        PD_DrainCommands(desired, &target_dirty);
+        if (!desired->enabled)
+        {
+            return PD_SESSION_DISABLED;
+        }
+
         FUSB302_PdStatus_t status;
         if (FUSB302_ReadPdStatus(&status) != HAL_OK)
         {
-            return false;
+            return PD_SESSION_RECONNECT;
         }
         if (status.hard_reset)
         {
-            PD_SetDisplayData(PD_DISPLAY_REQUESTING, 0U);
-            return FUSB302_ResetPd() == HAL_OK;
+            PD_UpdateSnapshot(PD_DISPLAY_REQUESTING, desired, &cap_info, active_mode, 0U, 0U);
+            return FUSB302_ResetPd() == HAL_OK ? PD_SESSION_HARD_RESET : PD_SESSION_RECONNECT;
         }
 
         uint32_t now = osKernelGetTickCount();
@@ -505,7 +776,7 @@ static bool PD_RunPpsSession(void)
             {
                 if ((uint32_t)(now - state_tick) >= PD_VBUS_TIMEOUT_TICKS)
                 {
-                    return false;
+                    return PD_SESSION_RECONNECT;
                 }
                 osDelay(PD_POLL_TICKS);
                 continue;
@@ -519,7 +790,7 @@ static bool PD_RunPpsSession(void)
             }
             if ((uint32_t)(now - vbus_low_tick) >= PD_VBUS_LOSS_DEBOUNCE_TICKS)
             {
-                return false;
+                return PD_SESSION_RECONNECT;
             }
             osDelay(PD_POLL_TICKS);
             continue;
@@ -531,13 +802,13 @@ static bool PD_RunPpsSession(void)
         {
             if (status.tx_failed)
             {
-                return false;
+                return PD_SESSION_RECONNECT;
             }
             if (!status.tx_acked)
             {
                 if ((uint32_t)(now - state_tick) >= PD_TX_TIMEOUT_TICKS)
                 {
-                    return false;
+                    return PD_SESSION_RECONNECT;
                 }
                 osDelay(PD_POLL_TICKS);
                 continue;
@@ -555,7 +826,7 @@ static bool PD_RunPpsSession(void)
         bool send_request = false;
         if (FUSB302_ReadPacket(&packet, &received) != HAL_OK)
         {
-            return false;
+            return PD_SESSION_RECONNECT;
         }
         now = osKernelGetTickCount();
 
@@ -567,7 +838,7 @@ static bool PD_RunPpsSession(void)
 
             if (control && type == PD_CTRL_SOFT_RESET)
             {
-                return false; /* 联调版通过重新挂接恢复会话。 */
+                return PD_SESSION_RECONNECT;
             }
             /* GoodCRC 回显本机发送序号，源端重复帧也须跳过策略处理。 */
             if ((!control || type != PD_CTRL_GOOD_CRC) && rx_id != last_rx_id)
@@ -575,12 +846,32 @@ static bool PD_RunPpsSession(void)
                 last_rx_id = rx_id;
                 if (!control && type == PD_DATA_SOURCE_CAP)
                 {
-                    /* 新公告会改变对象位置，后续请求以最新列表为准。 */
-                    PD_SetDisplayData(PD_DISPLAY_SOURCE_CAP, 0U);
-                    rdo = PD_BuildPpsRdo(&packet);
-                    send_request = rdo != 0U;
+                    /* 新公告会改变对象位置，保存能力表并按最新列表请求。 */
+                    last_cap = packet;
+                    have_cap = true;
+                    PD_ParseSourceCaps(&last_cap, &cap_info);
+                    PD_UpdateSnapshot(PD_DISPLAY_SOURCE_CAP, desired, &cap_info,
+                                      active_mode, active_mv, active_ma);
+
+                    cand_mode = desired->mode;
+                    bool built = PD_BuildTargetRdo(&last_cap, desired->mode,
+                                                   desired->target_mv, desired->target_ma,
+                                                   &cand_rdo, &cand_rev, &cand_is_pps,
+                                                   &cand_mv, &cand_ma);
+                    if (!built)
+                    {
+                        /* 首次建链若不支持默认/目标档位，则回退 5V 固定档维持合规连接。 */
+                        cand_mode = PD_REQ_MODE_FIXED;
+                        built = PD_BuildTargetRdo(&last_cap, PD_REQ_MODE_FIXED,
+                                                  PPS_DEFAULT_MV, PPS_DEFAULT_MA,
+                                                  &cand_rdo, &cand_rev, &cand_is_pps,
+                                                  &cand_mv, &cand_ma);
+                    }
+                    target_dirty = false;
+                    pending_is_refresh = false;
                     wait_retries = 0U;
                     state = PD_WAIT_SOURCE_CAP;
+                    send_request = built;
                 }
                 else if (control && state == PD_WAIT_ACCEPT)
                 {
@@ -598,16 +889,33 @@ static bool PD_RunPpsSession(void)
                     else if (type == PD_CTRL_REJECT || type == PD_CTRL_WAIT ||
                              type == PD_CTRL_NOT_SUPPORTED)
                     {
-                        state = PD_WAIT_SOURCE_CAP;
+                        if (have_contract)
+                        {
+                            /* 调压被拒时保留现有有效合约，并向界面反馈拒绝状态。 */
+                            state = PD_CONTRACT_READY;
+                            PD_UpdateSnapshot(PD_DISPLAY_REJECTED, desired, &cap_info,
+                                              active_mode, active_mv, active_ma);
+                        }
+                        else
+                        {
+                            state = PD_WAIT_SOURCE_CAP;
+                        }
                     }
                 }
                 else if (control && type == PD_CTRL_PS_RDY && state == PD_WAIT_PS_RDY)
                 {
-                    /* 源端已完成电源切换，至此才进入 PPS 就绪状态。 */
+                    /* 源端已完成电源切换，至此提交新合约状态。 */
                     have_contract = true;
                     wait_retries = 0U;
-                    state = PD_PPS_READY;
-                    PD_SetDisplayData(PD_DISPLAY_PPS_READY, PPS_TARGET_MV);
+                    active_rdo = cand_rdo;
+                    active_rev = cand_rev;
+                    active_mode = cand_mode;
+                    active_mv = cand_mv;
+                    active_ma = cand_ma;
+                    contract_is_pps = cand_is_pps;
+                    state = PD_CONTRACT_READY;
+                    PD_UpdateSnapshot(contract_is_pps ? PD_DISPLAY_PPS_READY : PD_DISPLAY_FIXED_READY,
+                                      desired, &cap_info, active_mode, active_mv, active_ma);
                 }
             }
         }
@@ -617,34 +925,74 @@ static bool PD_RunPpsSession(void)
             (state == PD_WAIT_PS_RDY && elapsed >= PD_PS_RDY_WAIT_TICKS) ||
             (state == PD_WAIT_RETRY && elapsed >= PD_RETRY_MAX_TICKS))
         {
-            return false;
+            return PD_SESSION_RECONNECT;
         }
 
-        if (state == PD_PPS_READY)
+        if (state == PD_CONTRACT_READY)
         {
-            uint32_t since_request = now - request_tick;
-            if (since_request >= PPS_REFRESH_MAX_TICKS)
+            bool need_sink_tx_ok = have_cap && (last_cap.header & PD_REV_MASK) == PD_SPEC_REV_30;
+            bool bus_ready = !received && (!need_sink_tx_ok || status.sink_tx_ok);
+
+            if (target_dirty && have_cap && bus_ready)
             {
-                return false;
+                target_dirty = false;
+                cand_mode = desired->mode;
+                if (PD_BuildTargetRdo(&last_cap, desired->mode,
+                                      desired->target_mv, desired->target_ma,
+                                      &cand_rdo, &cand_rev, &cand_is_pps,
+                                      &cand_mv, &cand_ma))
+                {
+                    pending_is_refresh = false;
+                    wait_retries = 0U;
+                    send_request = true;
+                }
+                else
+                {
+                    PD_UpdateSnapshot(PD_DISPLAY_REJECTED, desired, &cap_info,
+                                      active_mode, active_mv, active_ma);
+                }
             }
-            /* 空闲且源端给出 SinkTxOK 时，主动重发刚才的 PPS 请求。 */
-            send_request = !received && status.sink_tx_ok &&
-                           since_request >= PPS_REFRESH_TICKS;
+            else if (contract_is_pps)
+            {
+                uint32_t since_request = now - request_tick;
+                if (since_request >= PPS_REFRESH_MAX_TICKS)
+                {
+                    return PD_SESSION_RECONNECT;
+                }
+                /* PPS 合约空闲时周期刷新请求，不触发 UI 请求中闪烁。 */
+                if (!received && status.sink_tx_ok && since_request >= PPS_REFRESH_TICKS)
+                {
+                    cand_rdo = active_rdo;
+                    cand_rev = active_rev;
+                    cand_mode = active_mode;
+                    cand_is_pps = true;
+                    cand_mv = active_mv;
+                    cand_ma = active_ma;
+                    pending_is_refresh = true;
+                    send_request = true;
+                }
+            }
         }
         else if (state == PD_WAIT_RETRY)
         {
+            bool need_sink_tx_ok = have_cap && (last_cap.header & PD_REV_MASK) == PD_SPEC_REV_30;
             send_request = !received && elapsed >= PD_RETRY_DELAY_TICKS &&
-                           (!have_contract || status.sink_tx_ok);
+                           (!have_contract || !need_sink_tx_ok || status.sink_tx_ok);
         }
 
         if (send_request)
         {
-            if (FUSB302_SendRequestRdo(rdo, PD_SPEC_REV_30, tx_id) != HAL_OK)
+            if (FUSB302_SendRequestRdo(cand_rdo, cand_rev, tx_id) != HAL_OK)
             {
-                PD_SetDisplayData(PD_DISPLAY_ERROR, 0U);
-                return false;
+                PD_UpdateSnapshot(PD_DISPLAY_ERROR, desired, &cap_info,
+                                  active_mode, active_mv, active_ma);
+                return PD_SESSION_RECONNECT;
             }
-            PD_SetDisplayData(PD_DISPLAY_REQUESTING, 0U);
+            if (!pending_is_refresh)
+            {
+                PD_UpdateSnapshot(PD_DISPLAY_REQUESTING, desired, &cap_info,
+                                  active_mode, active_mv, active_ma);
+            }
             state_tick = osKernelGetTickCount();
             state = PD_WAIT_TX;
         }
@@ -655,43 +1003,95 @@ static bool PD_RunPpsSession(void)
 
 void PDTask(void *argument)
 {
-    bool initial_start = true;
+    pd_desired_cfg_t desired = {
+        .enabled = false,
+        .mode = PD_REQ_MODE_PPS,
+        .target_mv = PPS_DEFAULT_MV,
+        .target_ma = PPS_DEFAULT_MA
+    };
+    bool reconnecting = false;
 
     (void)argument;
 
     for (;;)
     {
-        PD_SetDisplayData(PD_DISPLAY_IDLE, 0U);
-        if (initial_start)
+        /* 关闭状态：断开 PB10 并等待 GUI 发来开启指令。 */
+        while (!desired.enabled)
         {
-            /* 首次启动直接接通 CC，避免上游断电后 MCU 无法继续运行。 */
-            HAL_GPIO_WritePin(GPIOB, GPIO_PIN_10, GPIO_PIN_SET);
-            initial_start = false;
+            HAL_GPIO_WritePin(GPIOB, GPIO_PIN_10, GPIO_PIN_RESET);
+            PD_UpdateSnapshot(PD_DISPLAY_OFF, &desired, NULL, PD_REQ_MODE_FIXED, 0U, 0U);
+            reconnecting = false;
+
+            pd_cmd_t cmd;
+            if (PD_CmdQueue != NULL &&
+                osMessageQueueGet(PD_CmdQueue, &cmd, NULL, osWaitForever) == osOK)
+            {
+                PD_ApplyCmd(&cmd, &desired, NULL);
+            }
+            else
+            {
+                osDelay(50U);
+            }
         }
-        else
+
+        PD_DrainCommands(&desired, NULL);
+        if (!desired.enabled)
         {
-            /* 会话恢复时仍先断开 CC，让源端重新识别 Sink。 */
+            (void)FUSB302_Disable();
+            continue;
+        }
+
+        PD_UpdateSnapshot(PD_DISPLAY_IDLE, &desired, NULL, PD_REQ_MODE_FIXED, 0U, 0U);
+        if (reconnecting)
+        {
+            /* 会话恢复时先断开 CC 200ms，让源端识别断开后重新协商。 */
             HAL_GPIO_WritePin(GPIOB, GPIO_PIN_10, GPIO_PIN_RESET);
             osDelay(200U);
+            PD_DrainCommands(&desired, NULL);
+            if (!desired.enabled)
+            {
+                (void)FUSB302_Disable();
+                continue;
+            }
         }
+
         if (FUSB302_StartSinkDetection() != HAL_OK)
         {
-            PD_SetDisplayData(PD_DISPLAY_ERROR, 0U);
+            PD_UpdateSnapshot(PD_DISPLAY_ERROR, &desired, NULL, PD_REQ_MODE_FIXED, 0U, 0U);
+            reconnecting = true;
+            osDelay(100U);
             continue;
         }
         HAL_GPIO_WritePin(GPIOB, GPIO_PIN_10, GPIO_PIN_SET);
+        reconnecting = true;
 
         uint8_t togss;
         while (FUSB302_ReadToggleStatus(&togss) == HAL_OK)
         {
+            PD_DrainCommands(&desired, NULL);
+            if (!desired.enabled)
+            {
+                (void)FUSB302_Disable();
+                HAL_GPIO_WritePin(GPIOB, GPIO_PIN_10, GPIO_PIN_RESET);
+                break;
+            }
+
             if (togss != 0U)
             {
                 if (FUSB302_ConfigurePdRx(togss) == HAL_OK)
                 {
-                    PD_SetDisplayData(PD_DISPLAY_CC_ATTACHED, 0U);
-                    while (PD_RunPpsSession())
+                    PD_UpdateSnapshot(PD_DISPLAY_CC_ATTACHED, &desired, NULL,
+                                      PD_REQ_MODE_FIXED, 0U, 0U);
+                    PD_SessionResult_t res;
+                    do
                     {
-                        /* 对端 Hard Reset 后重新等 Source_Capabilities。 */
+                        res = PD_RunSession(&desired);
+                    } while (res == PD_SESSION_HARD_RESET);
+
+                    if (res == PD_SESSION_DISABLED)
+                    {
+                        (void)FUSB302_Disable();
+                        HAL_GPIO_WritePin(GPIOB, GPIO_PIN_10, GPIO_PIN_RESET);
                     }
                 }
                 break;

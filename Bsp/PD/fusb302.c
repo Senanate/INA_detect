@@ -367,3 +367,14 @@ HAL_StatusTypeDef FUSB302_ResetPd(void)
 {
     return FUSB302_WriteReg(FUSB_REG_RESET, FUSB_RESET_PD_RESET);
 }
+
+HAL_StatusTypeDef FUSB302_Disable(void)
+{
+    HAL_StatusTypeDef status = FUSB302_WriteReg(FUSB_REG_RESET, FUSB_RESET_SW_RES);
+    if (status != HAL_OK)
+    {
+        return status;
+    }
+
+    return FUSB302_WriteReg(FUSB_REG_POWER, 0x00U);
+}

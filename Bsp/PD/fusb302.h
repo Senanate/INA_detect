@@ -79,4 +79,10 @@ HAL_StatusTypeDef FUSB302_ReadPdStatus(FUSB302_PdStatus_t *status);
 /** 复位 PD 收发逻辑。失败时返回 HAL 的 I²C 错误。 */
 HAL_StatusTypeDef FUSB302_ResetPd(void);
 
+/**
+ * @brief 软件复位并关闭 FUSB302 内部电源域，用于断开 CC 前的清理。
+ * @return HAL_OK 表示已关闭，其余返回值表示 I²C 写入失败。
+ */
+HAL_StatusTypeDef FUSB302_Disable(void);
+
 #endif /* FUSB302_H */

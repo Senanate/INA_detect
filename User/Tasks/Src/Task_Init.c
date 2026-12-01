@@ -9,8 +9,9 @@
 #include "User_Tasks.h"
 
 //宏定义
-#define ADC_QUEUE_DEPTH 2U // ADC DMA采集数据队列深度
-#define KEY_QUEUE_DEPTH 8U // 缓冲整屏重绘时到达的按键事件
+#define ADC_QUEUE_DEPTH    2U // ADC DMA采集数据队列深度
+#define KEY_QUEUE_DEPTH    8U // 缓冲整屏重绘时到达的按键事件
+#define PD_CMD_QUEUE_DEPTH 4U // GUI 发送给 PDTask 的启停与调压指令队列深度
 
 
 /*队列定义-------------------------*/
@@ -20,6 +21,8 @@ osMessageQueueId_t Key_MessageQueue;
 // ADC DMA采集数据队列
 // 流向为 ADC DMA 回调 -> ADCTask
 osMessageQueueId_t ADC_MessageQueue;
+// GUI -> PDTask 控制指令队列
+osMessageQueueId_t PD_CmdQueue;
 /* Tasks ---------------------------------------------------------------------*/
 //硬件初始化任务
 osThreadId_t Hardware_Init_Handle;
@@ -70,7 +73,8 @@ void Task_Init(void *argument)
     /*创建消息队列*/
     Key_MessageQueue = osMessageQueueNew(KEY_QUEUE_DEPTH, sizeof(key_event_t), NULL);
     ADC_MessageQueue = osMessageQueueNew(ADC_QUEUE_DEPTH, sizeof(ADC_Block_t), NULL);//创建ADC DMA采集数据队列,每个队列消息保存一半 DMA 缓冲区的数据
-    if (Key_MessageQueue == NULL || ADC_MessageQueue == NULL)
+    PD_CmdQueue = osMessageQueueNew(PD_CMD_QUEUE_DEPTH, sizeof(pd_cmd_t), NULL);
+    if (Key_MessageQueue == NULL || ADC_MessageQueue == NULL || PD_CmdQueue == NULL)
     {
         Error_Handler();
     }

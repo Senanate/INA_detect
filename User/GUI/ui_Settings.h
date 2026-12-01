@@ -13,11 +13,15 @@ extern "C" {
 // SCREEN: ui_Settings
 extern void ui_Settings_screen_init(void);
 extern lv_obj_t * ui_Settings;
+extern lv_obj_t * ui_SettingsHint;
 extern lv_obj_t * ui_BrightnessRow;
 extern lv_obj_t * ui_Label1;
 extern lv_obj_t * ui_BrightnessValue;
+extern lv_obj_t * ui_BrightnessTrack;
+extern lv_obj_t * ui_BrightnessFill;
 extern lv_obj_t * ui_BrightnessRow2;
 extern lv_obj_t * ui_Label3;
+extern lv_obj_t * ui_KeySoundBadge;
 extern lv_obj_t * ui_KeySoundValue;
 extern lv_obj_t * ui_BrightnessRow3;
 extern lv_obj_t * ui_Label4;
@@ -25,6 +29,10 @@ extern lv_obj_t * ui_RefreshValue;
 extern lv_obj_t * ui_BrightnessRow4;
 extern lv_obj_t * ui_Label5;
 extern lv_obj_t * ui_RotationValue;
+extern lv_obj_t * ui_PpsSwitchRow;
+extern lv_obj_t * ui_PpsSwitchLabel;
+extern lv_obj_t * ui_PpsSwitchBadge;
+extern lv_obj_t * ui_PpsSwitchValue;
 extern lv_obj_t * ui_Label6;
 // CUSTOM VARIABLES
 
@@ -33,4 +41,3 @@ extern lv_obj_t * ui_Label6;
 #endif
 
 #endif
-
